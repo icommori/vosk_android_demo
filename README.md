@@ -1,62 +1,125 @@
 # Vosk Android Demo (Extended Version)
 
-基於 [Alpha Cephei's Vosk Android Demo](https://github.com/alphacep/vosk-android-demo) 的強化版本，專為 Android 平台開發的離線語音識別工具。
+An extended version of [Alpha Cephei's Vosk Android Demo](https://github.com/alphacep/vosk-android-demo), built for the MTK Android [Innocomm sog36] platform. Adds offline speech recognition with USB camera microphone audio capture.
 
 <p align="center">
   <img src="doc/demo001.png" width="250" alt="Demo Screenshot 1" />
   <img src="doc/demo002.png" width="250" alt="Demo Screenshot 2" />
+  <img src="doc/demo003.png" width="250" alt="Demo Screenshot 3" />
 </p>
 
+---
 
-## 🌟 主要功能 (Features)
+## Features
 
-- **離線語音識別**：完全離線運行，無需互聯網連接，保護隱私且響應迅速。
-- **繁體中文支持**：內建簡轉繁轉換功能（Transliteration），支援繁體中文輸出。
-- **多種識別模式**：
-  - **麥克風即時識別**：支援即時語音轉文字，並具備暫停與繼續功能。
-  - **音訊檔案識別**：支援從手機中選擇音訊檔案（如 WAV）進行離線識別，並支援自動跳過 44-byte WAV 標頭。
-- **Material 3 UI**：採用現代化的 Material Design 3 界面。
-- **歷史記錄顯示**：
-  - 自動添加時間戳記。
-  - 支援自動滾動查看最新結果。
-  - 支援手動清除識別歷史。
-- **模型自動部署**：啟動時自動解壓 `assets` 中的型號至內部儲存空間。
+- **Offline speech recognition**: Runs entirely on-device with no internet connection required.
+- **Multi-language switching**: Dropdown to select English / Chinese / Japanese; automatically loads the corresponding model. Defaults to Chinese.
+- **USB camera microphone**: Captures PCM audio directly from USB Audio Class (UAC) devices via JNI + Linux `USBDEVFS` isochronous transfers, bypassing the Android Java USB API's isochronous limitation.
+- **File recognition**: Select a WAV file (16kHz Mono 16-bit) from device storage for direct transcription.
+- **Live microphone recognition**: Supports both the internal microphone and USB camera microphone, with pause/resume.
+- **Timestamped history**:
+  - Each result is prefixed with `[HH:mm:ss]`.
+  - Up to 50 lines retained; auto-scrolls to the latest result.
+  - FAB clear button to wipe the history.
+- **Automatic model deployment**: On startup, unpacks the model from `assets` to internal storage; shows the model name and locks controls while loading.
+- **Company QR code watermark**: Displays a QR code linking to `https://www.innocomm.com/` with the company logo as a semi-transparent overlay at the center of the screen.
 
 ---
 
-## 🎙 音訊測試工具 (Audio Testing Tool)
+## Architecture
 
-專案中的 `doc/gen_speech_commands.py` 是一個實用的 Python 腳本，用於生成測試用的音訊檔案：
+### Audio source paths
 
-- **Edge TTS 整合**：利用 Microsoft Edge 的 TTS 服務，生成自然流暢的台灣繁體中文語音。
-- **自動化合併**：將多個語音指令（如「開始語音辨識」、「向上移動」等）自動合併為一個長音檔。
-- **自定義間隔**：在每個指令之間自動插入 3 秒的靜音，方便測試識別器的反應與準確性。
-- **標準化輸出**：輸出的 WAV 檔案已預先設定為 **16000Hz, Mono, 16-bit**，完全符合 Vosk 辨識器的格式要求。
+```
+Internal mic:  SpeechService (Vosk) <- AudioRecord
 
-使用方法：
+USB camera:    SpeechStreamService (Vosk)
+                 <- PipedInputStream
+                 <- onRawPcmReceived (downsample 48kHz Mono -> 16kHz Mono)
+                 <- JNI nativeStreamLoop (USBDEVFS isochronous URB pool)
+                 <- UsbDeviceConnection.getFileDescriptor()
+
+WAV file:      SpeechStreamService (Vosk)
+                 <- InputStream (skip 44-byte WAV header)
+                 <- ContentResolver.openInputStream(uri)
+```
+
+### USB audio downsampling
+
+USB Audio Class devices output **48kHz Mono 16-bit PCM**. Vosk requires **16kHz Mono 16-bit**:
+one sample is kept for every 3 (step = 6 bytes), yielding an output rate of 32,000 bytes/sec.
+
+### JNI USB Isochronous (`app/src/main/cpp/usb_isoc.cpp`)
+
+- Ring URB pool: 4 URBs x 8 iso packets, continuously cycling submit / REAPURBNDELAY.
+- `USBDEVFS_SETINTERFACE` is called from C to switch the alternate setting.
+- UAC1 `SET_CUR` configures the device sample rate.
+- Each batch of PCM data is delivered to Java via `DataCallback.onData(byte[])`.
+
+---
+
+## Model Setup
+
+1. Download the required language models from [Vosk Models](https://alphacephei.com/vosk/models) and unzip.
+2. Place the model directories under `models/src/main/assets/`:
+   ```
+   models/src/main/assets/
+   ├── model-en-us/
+   ├── model-small-cn-0.22/
+   └── model-small-ja-0.22/
+   ```
+3. `models/build.gradle` **automatically scans** the `assets/` subdirectories and generates a `uuid` for each — no manual edits needed.
+4. To add a new language, add the corresponding entries to the `LANG_LABELS` / `MODEL_NAMES` arrays in `VoskActivity.java`.
+
+---
+
+## Build Requirements
+
+| Item | Version |
+|------|---------|
+| Android Studio | Hedgehog+ |
+| NDK | 28.x |
+| CMake | 3.22+ |
+| Java | 17 (Android Studio JBR) |
+| minSdk | 24 |
+| targetSdk | 36 |
+
+```bash
+export JAVA_HOME=/path/to/android-studio/jbr
+./gradlew installDebug
+```
+
+---
+
+## Audio Testing Tool
+
+`doc/gen_speech_commands.py` generates test audio files:
+
+- Uses Microsoft Edge TTS to synthesize Traditional Chinese (Taiwan) speech.
+- Merges multiple commands with 3-second silence gaps between them.
+- Outputs **16kHz Mono 16-bit WAV** compatible with Vosk.
+
 ```bash
 python3 doc/gen_speech_commands.py
+# Requires: edge-tts, ffmpeg
 ```
-*需安裝 `edge-tts` 與 `ffmpeg`。*
 
 ---
 
+## License
 
-## 📦 模型設置 (Model Setup)
+MIT License — see [LICENSE](LICENSE) for details.
 
-1. 將 Vosk 離線模型下載並解壓。
-2. 將模型文件夾放入 `app/src/main/assets`。
-3. 確保在 `VoskActivity.java` 中配置的模型路徑與文件夾名稱一致：
-   ```java
-   StorageService.unpack(this, "model-small-cn-0.22", "model", ...);
-   ```
+Speech recognition powered by [Vosk](https://alphacephei.com/vosk/) (Apache 2.0).
+Models sourced from [alphacephei.com/vosk/models](https://alphacephei.com/vosk/models) — see individual model pages for license details.
 
-## 📄 License
+- **Developed by**: InnoComm
+- **Maintained by**: Mori Lin
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+## Credits
 
-## 🔍 出處與致謝 (Credits)
+- **Original project**: [vosk-android-demo](https://github.com/alphacep/vosk-android-demo) by Alpha Cephei Inc.
+- **Core engine**: [Vosk API](https://alphacephei.com/vosk/)
+- **Additions**: multi-language switching, USB camera microphone via JNI, Simplified-to-Traditional conversion, timestamped history, WAV file recognition, company QR code watermark.
 
-- **原始專案**: [vosk-android-demo](https://github.com/alphacep/vosk-android-demo) by Alpha Cephei Inc.
-- **核心引擎**: [Vosk API](https://alphacephei.com/vosk/)
-- **改進內容**: 增加繁中轉譯、UI 改進、檔案選擇器支援等功能。
+

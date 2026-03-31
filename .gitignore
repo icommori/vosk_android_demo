@@ -4,21 +4,16 @@ gradle-app.setting
 !gradle-wrapper.jar
 .gradletasknamecache
 
-# IntelliJ IDEA
+# IntelliJ IDEA / Android Studio
 .idea/
 *.iml
 *.ipr
 *.iws
-
-# Android Studio
 local.properties
 captures/
 .externalNativeBuild/
 .cxx/
 execution.json
-*.apk
-*.aar
-*.apks
 
 # Build outputs
 build/
@@ -30,16 +25,27 @@ build/
 /gen/
 temp/
 
-# Settings & Metadata (Legacy/Other)
-.settings/
-.metadata/
+# APK / AAR
+*.apk
+*.aar
+*.apks
 
-# Keys & Secrets (CRITICAL)
+# NDK / CMake
+*.so
+*.o
+*.a
+CMakeFiles/
+cmake_install.cmake
+
+# Keys & Secrets
 *.jks
 *.keystore
 *.p12
 *.jceks
 google-services.json
+
+# Java heap dumps
+*.hprof
 
 # OS specific
 .DS_Store
@@ -55,3 +61,8 @@ Thumbs.db
 *.md5
 *.lst
 /remove.sh
+/doc/gen_speech_commands.py
+
+# Settings & Metadata
+.settings/
+.metadata/

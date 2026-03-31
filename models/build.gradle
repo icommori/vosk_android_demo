@@ -17,14 +17,20 @@ android {
     }
 }
 
-tasks.register('genUUID') {
-    def uuid = UUID.randomUUID().toString()
-    def odir = file("$buildDir/generated/assets/model-small-cn-0.22")
-    def ofile = file("$odir/uuid")
-    doLast {
-        mkdir odir
-        ofile.text = uuid
+def assetsDir = file("src/main/assets")
+if (assetsDir.exists()) {
+    assetsDir.eachDir { modelDir ->
+        def modelName = modelDir.name
+        tasks.register("genUUID_${modelName.replace('-', '_').replace('.', '_')}") {
+            def uuid = UUID.randomUUID().toString()
+            def odir = file("$buildDir/generated/assets/${modelName}")
+            def ofile = file("$odir/uuid")
+            doLast {
+                mkdir odir
+                ofile.text = uuid
+            }
+        }
     }
 }
 
-preBuild.dependsOn(genUUID)
+preBuild.dependsOn tasks.matching { it.name.startsWith('genUUID_') }

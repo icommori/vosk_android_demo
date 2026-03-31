@@ -1,54 +1,46 @@
-// Copyright 2019 Alpha Cephei Inc.
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//       http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 package org.vosk.demo;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
-import android.net.Uri;
-import androidx.activity.result.ActivityResultLauncher;
-import androidx.activity.result.contract.ActivityResultContracts;
-import androidx.appcompat.app.AppCompatActivity;
 import android.content.pm.PackageManager;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbManager;
+import android.net.Uri;
 import android.os.Bundle;
 import android.text.method.ScrollingMovementMethod;
 import android.util.Log;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.Spinner;
 import android.widget.TextView;
-import com.google.android.material.button.MaterialButton;
 
-import org.json.JSONArray;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.annotation.NonNull;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+
 import org.vosk.LibVosk;
 import org.vosk.LogLevel;
 import org.vosk.Model;
 import org.vosk.Recognizer;
-import org.vosk.android.RecognitionListener;
 import org.vosk.android.SpeechService;
 import org.vosk.android.SpeechStreamService;
 import org.vosk.android.StorageService;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.util.Arrays;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 
-import androidx.annotation.NonNull;
-import androidx.core.app.ActivityCompat;
-import androidx.core.content.ContextCompat;
-
-public class VoskActivity extends AppCompatActivity implements
-        RecognitionListener {
+public class VoskActivity extends AppCompatActivity {
 
     static private final int STATE_START = 0;
     static private final int STATE_READY = 1;
@@ -56,15 +48,16 @@ public class VoskActivity extends AppCompatActivity implements
     static private final int STATE_FILE = 3;
     static private final int STATE_MIC = 4;
 
-    /* Used to handle permission request */
     private static final int PERMISSIONS_REQUEST_RECORD_AUDIO = 1;
     private static final String TAG = "innocomm";
+
+    private static final String[] LANG_LABELS = {"English", "中文", "日本語"};
+    private static final String[] MODEL_NAMES  = {"model-en-us", "model-small-cn-0.22", "model-small-ja-0.22"};
+    private static final int DEFAULT_LANG_IDX  = 1; // 中文
 
     private Model model;
     private SpeechService speechService;
     private SpeechStreamService speechStreamService;
-    private TextView resultView;
-    private String grammarJson;
     private final ActivityResultLauncher<Intent> filePickerLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
             result -> {
@@ -75,252 +68,270 @@ public class VoskActivity extends AppCompatActivity implements
                     setUiState(STATE_DONE);
                 }
             });
+    private TextView resultView;
+    private Spinner languageSpinner;
+    private UsbNativeAudioManager usbNativeAudioManager;
+    private String currentModelName = MODEL_NAMES[DEFAULT_LANG_IDX];
+    private boolean isFirstReady = true;
 
     @Override
     public void onCreate(Bundle state) {
         super.onCreate(state);
         setContentView(R.layout.main);
 
-        // Setup layout
         resultView = findViewById(R.id.result_text);
         setUiState(STATE_START);
 
-        findViewById(R.id.recognize_file).setOnClickListener(view -> recognizeFile());
-        findViewById(R.id.recognize_mic).setOnClickListener(view -> recognizeMicrophone());
-        MaterialButton pauseBtn = findViewById(R.id.pause);
-        pauseBtn.addOnCheckedChangeListener((view, isChecked) -> {
-            pauseBtn.setText(isChecked ? R.string.continueRecognition : R.string.pause);
-            pause(isChecked);
+        // Language spinner
+        languageSpinner = findViewById(R.id.language_spinner);
+        ArrayAdapter<String> spinnerAdapter = new ArrayAdapter<>(this,
+                R.layout.spinner_item, LANG_LABELS);
+        spinnerAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        languageSpinner.setAdapter(spinnerAdapter);
+        languageSpinner.setSelection(DEFAULT_LANG_IDX, false);
+        languageSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, android.view.View view, int position, long id) {
+                String selected = MODEL_NAMES[position];
+                if (!selected.equals(currentModelName)) {
+                    stopRecognition();
+                    currentModelName = selected;
+                    initModel();
+                }
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
 
+        findViewById(R.id.recognize_file).setOnClickListener(view -> recognizeFile());
+        findViewById(R.id.recognize_mic).setOnClickListener(view -> startRecognitionWithDeviceSelection());
+        findViewById(R.id.pause).setOnClickListener(view -> pause(false));
         findViewById(R.id.clear_btn).setOnClickListener(view -> {
             historyText.setLength(0);
             resultView.setText("");
         });
 
+        setupQrAndLogo();
+
         LibVosk.setLogLevel(LogLevel.INFO);
 
-        // 讀取自訂詞表
-        /*InputStream grammarStream = null;
-        try {
-            grammarStream = getAssets().open("custom_grammar.json");
-            byte[] grammarBytes = new byte[grammarStream.available()];
-            grammarStream.read(grammarBytes);
-            grammarJson = new String(grammarBytes, "UTF-8");
-            Log.v(TAG,"grammarJson: "+grammarJson);
-        } catch (IOException e) {
-            throw new RuntimeException(e);
-        }*/
-        //~
-
-        // Check if user has given permission to record audio, init the model after permission is granted
-        int permissionCheck = ContextCompat.checkSelfPermission(getApplicationContext(), Manifest.permission.RECORD_AUDIO);
-        if (permissionCheck != PackageManager.PERMISSION_GRANTED) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.RECORD_AUDIO}, PERMISSIONS_REQUEST_RECORD_AUDIO);
         } else {
             initModel();
         }
     }
 
-    private void initModel() {
-        StorageService.unpack(this, "model-small-cn-0.22", "model",
-                (model) -> {
-                    this.model = model;
-                    setUiState(STATE_READY);
-                },
-                (exception) -> setErrorState("Failed to unpack the model" + exception.getMessage()));
+    private void setupQrAndLogo() {
+        android.view.View qrLayout = findViewById(R.id.qrLogoLayout);
+        qrLayout.post(() -> {
+            int size = qrLayout.getWidth();
+            if (size > 0) {
+                android.graphics.Bitmap qrBitmap = QrCodeGenerator.generate("https://www.innocomm.com/", size);
+                ((android.widget.ImageView) findViewById(R.id.ivQrCode)).setImageBitmap(qrBitmap);
+            }
+            ((android.widget.ImageView) findViewById(R.id.ivBottomLogo)).setImageResource(R.drawable.logo);
+        });
     }
 
+    private void initModel() {
+        model = null;
+        setUiState(STATE_START);
+        appendStatus("Loading: " + currentModelName + " ...");
+        languageSpinner.setEnabled(false);
+        StorageService.unpack(this, currentModelName, "model",
+                (m) -> {
+                    this.model = m;
+                    languageSpinner.setEnabled(true);
+                    setUiState(STATE_READY);
+                },
+                (exception) -> {
+                    languageSpinner.setEnabled(true);
+                    setErrorState("Failed: " + exception.getMessage());
+                });
+    }
 
     @Override
-    public void onRequestPermissionsResult(int requestCode,
-                                           @NonNull String[] permissions, @NonNull int[] grantResults) {
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-
-        if (requestCode == PERMISSIONS_REQUEST_RECORD_AUDIO) {
-            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                // Recognizer initialization is a time-consuming and it involves IO,
-                // so we execute it in async task
-                initModel();
-            } else {
-                finish();
-            }
+        if (requestCode == PERMISSIONS_REQUEST_RECORD_AUDIO && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            currentModelName = MODEL_NAMES[languageSpinner.getSelectedItemPosition()];
+            initModel();
         }
     }
 
     @Override
     public void onDestroy() {
         super.onDestroy();
-
-        if (speechService != null) {
-            speechService.stop();
-            speechService.shutdown();
-        }
-
-        if (speechStreamService != null) {
-            speechStreamService.stop();
-        }
+        stopRecognition();
     }
 
-    private StringBuilder historyText = new StringBuilder();
-
-    private String toTraditional(String text) {
-        if (text == null || text.isEmpty()) return text;
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-            try {
-                android.icu.text.Transliterator t = android.icu.text.Transliterator.getInstance("Hans-Hant");
-                return t.transliterate(text);
-            } catch (Exception e) {
-                try {
-                    android.icu.text.Transliterator t = android.icu.text.Transliterator.getInstance("Simplified-Traditional");
-                    return t.transliterate(text);
-                } catch (Exception e2) {
-                    return text;
-                }
-            }
-        }
-        return text;
-    }
-
-    private String parseText(String hypothesis, String key) {
-        try {
-            org.json.JSONObject obj = new org.json.JSONObject(hypothesis);
-            if (obj.has(key)) {
-                return toTraditional(obj.getString(key).trim());
-            }
-        } catch (org.json.JSONException e) {
-            // Not JSON
-        }
-        return "";
-    }
-
-    private void updateTextView(String partial) {
-        String currentText = historyText.toString();
-        String[] lines = currentText.split("\n");
-        if (lines.length > 50) {
-            historyText.setLength(0);
-            for (int i = lines.length - 50; i < lines.length; i++) {
-                if (!lines[i].trim().isEmpty()) {
-                    historyText.append(lines[i]).append("\n");
-                }
-            }
-        }
-
-        String displayText = historyText.toString();
-        if (partial != null && !partial.isEmpty()) {
-            displayText += partial + " ...";
-        }
-
-        resultView.setText(displayText);
-
-        resultView.post(() -> {
-            if (resultView.getLayout() != null) {
-                int scrollAmount = resultView.getLayout().getLineBottom(resultView.getLineCount() - 1) - resultView.getHeight() + resultView.getPaddingBottom();
-                if (scrollAmount > 0) {
-                    resultView.scrollTo(0, scrollAmount);
-                } else {
-                    resultView.scrollTo(0, 0);
-                }
-            }
+    private void setErrorState(String message) {
+        appendStatus("Error: " + message);
+        runOnUiThread(() -> {
+            ((Button) findViewById(R.id.recognize_mic)).setText(R.string.recognize_microphone);
+            findViewById(R.id.recognize_file).setEnabled(true);
+            findViewById(R.id.recognize_mic).setEnabled(true);
         });
-    }
-
-    @Override
-    public void onResult(String hypothesis) {
-        String text = parseText(hypothesis, "text");
-        if (!text.isEmpty()) {
-            Log.v(TAG,"onResult "+text);
-            String timeStamp = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(new java.util.Date());
-            historyText.append("[").append(timeStamp).append("] ").append(text).append("\n");
-        }
-        updateTextView("");
-    }
-
-    @Override
-    public void onFinalResult(String hypothesis) {
-        String text = parseText(hypothesis, "text");
-        if (!text.isEmpty()) {
-            Log.v(TAG,"onFinalResult "+text);
-            String timeStamp = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(new java.util.Date());
-            historyText.append("[").append(timeStamp).append("] ").append(text).append("\n");
-        }
-        updateTextView("");
-        setUiState(STATE_DONE);
-        if (speechStreamService != null) {
-            speechStreamService = null;
-        }
-    }
-
-    @Override
-    public void onPartialResult(String hypothesis) {
-        String text = parseText(hypothesis, "partial");
-        if (!text.isEmpty()) {
-            //Log.v(TAG,"onPartialResult "+text);
-            String timeStamp = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(new java.util.Date());
-            updateTextView("[" + timeStamp + "] " + text);
-        }
-    }
-
-    @Override
-    public void onError(Exception e) {
-        Log.v(TAG,"onError "+e.toString());
-        setErrorState(e.getMessage());
-    }
-
-    @Override
-    public void onTimeout() {
-        Log.v(TAG,"onTimeout ");
-        setUiState(STATE_DONE);
     }
 
     private void setUiState(int state) {
         switch (state) {
             case STATE_START:
-                resultView.setText(R.string.preparing);
                 resultView.setMovementMethod(new ScrollingMovementMethod());
                 findViewById(R.id.recognize_file).setEnabled(false);
                 findViewById(R.id.recognize_mic).setEnabled(false);
-                findViewById(R.id.pause).setEnabled((false));
                 break;
             case STATE_READY:
-                resultView.setText(R.string.ready);
+                if (isFirstReady) {
+                    isFirstReady = false;
+                    try {
+                        String ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+                        appendStatus("v" + ver + " Ready");
+                    } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+                        appendStatus(getString(R.string.ready));
+                    }
+                }
+                ((Button) findViewById(R.id.recognize_file)).setText(R.string.recognize_file);
                 ((Button) findViewById(R.id.recognize_mic)).setText(R.string.recognize_microphone);
                 findViewById(R.id.recognize_file).setEnabled(true);
                 findViewById(R.id.recognize_mic).setEnabled(true);
-                findViewById(R.id.pause).setEnabled((false));
                 break;
             case STATE_DONE:
                 ((Button) findViewById(R.id.recognize_file)).setText(R.string.recognize_file);
                 ((Button) findViewById(R.id.recognize_mic)).setText(R.string.recognize_microphone);
                 findViewById(R.id.recognize_file).setEnabled(true);
                 findViewById(R.id.recognize_mic).setEnabled(true);
-                findViewById(R.id.pause).setEnabled((false));
-                ((MaterialButton) findViewById(R.id.pause)).setChecked(false);
                 break;
             case STATE_FILE:
                 ((Button) findViewById(R.id.recognize_file)).setText(R.string.stop_file);
-                resultView.setText(getString(R.string.starting));
-                findViewById(R.id.recognize_mic).setEnabled(false);
                 findViewById(R.id.recognize_file).setEnabled(true);
-                findViewById(R.id.pause).setEnabled((false));
+                findViewById(R.id.recognize_mic).setEnabled(false);
                 break;
             case STATE_MIC:
                 ((Button) findViewById(R.id.recognize_mic)).setText(R.string.stop_microphone);
-                resultView.setText(getString(R.string.say_something));
+                appendStatus(getString(R.string.say_something));
                 findViewById(R.id.recognize_file).setEnabled(false);
                 findViewById(R.id.recognize_mic).setEnabled(true);
-                findViewById(R.id.pause).setEnabled((true));
                 break;
             default:
-                throw new IllegalStateException("Unexpected value: " + state);
+                break;
         }
     }
 
-    private void setErrorState(String message) {
-        resultView.setText(message);
-        ((Button) findViewById(R.id.recognize_mic)).setText(R.string.recognize_microphone);
-        findViewById(R.id.recognize_file).setEnabled(false);
-        findViewById(R.id.recognize_mic).setEnabled(false);
+    private void pause(boolean checked) {
+        if (speechService != null) speechService.setPause(checked);
+    }
+
+    private void stopRecognition() {
+        if (speechService != null) { speechService.stop(); speechService.shutdown(); speechService = null; }
+        if (speechStreamService != null) { speechStreamService.stop(); speechStreamService = null; }
+        if (usbNativeAudioManager != null) { usbNativeAudioManager.stop(); usbNativeAudioManager = null; }
+        setUiState(STATE_READY);
+    }
+
+    private void startRecognitionWithDeviceSelection() {
+        if (speechStreamService != null || speechService != null || usbNativeAudioManager != null) {
+            stopRecognition();
+            return;
+        }
+
+        final List<String> labels = new ArrayList<>();
+        final List<UsbDevice> uvcDevices = new ArrayList<>();
+
+        labels.add("Internal Microphone");
+        uvcDevices.add(null);
+
+        UsbManager usbManager = (UsbManager) getSystemService(USB_SERVICE);
+        HashMap<String, UsbDevice> deviceList = usbManager.getDeviceList();
+        for (UsbDevice device : deviceList.values()) {
+            String name = (device.getProductName() != null) ? device.getProductName() : ("USB Device " + device.getVendorId());
+            labels.add("Native USB Manager: " + name);
+            uvcDevices.add(device);
+        }
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this);
+        builder.setTitle("Select Native USB Source");
+        builder.setItems(labels.toArray(new String[0]), (dialog, which) -> {
+            UsbDevice usbDevice = uvcDevices.get(which);
+            if (usbDevice != null) {
+                startRecognitionWithUsbNative(usbDevice);
+            } else {
+                startRecognitionWithInternalMic();
+            }
+        });
+        builder.show();
+    }
+
+    private void startRecognitionWithInternalMic() {
+        if (model == null) { initModel(); return; }
+        try {
+            Recognizer rec = new Recognizer(model, 16000.0f);
+            speechService = new SpeechService(rec, 16000.0f);
+            speechService.startListening(new RecognitionListenerAdapter());
+            setUiState(STATE_MIC);
+        } catch (IOException e) {
+            setErrorState(e.getMessage());
+        }
+    }
+
+    private void startRecognitionWithUsbNative(UsbDevice usbDev) {
+        if (model == null) { initModel(); return; }
+        appendStatus("Connecting to USB audio...");
+        try {
+            final PipedOutputStream pos = new PipedOutputStream();
+            final PipedInputStream pis = new PipedInputStream(pos, 320000);
+
+            usbNativeAudioManager = new UsbNativeAudioManager(this);
+            usbNativeAudioManager.start(usbDev, new UsbNativeAudioManager.AudioDataListener() {
+                private long totalBytes = 0;
+                @Override
+                public void onRawPcmReceived(byte[] data) {
+                    if (data == null || data.length == 0) return;
+                    try {
+                        // 48k Mono -> 16k Mono: every 6 bytes (3 mono frames) → keep first 2 bytes
+                        int step = 6;
+                        int outSize = (data.length / step) * 2;
+                        if (outSize > 0) {
+                            byte[] out = new byte[outSize];
+                            int oIdx = 0;
+                            long sum = 0;
+                            for (int i = 0; i + step <= data.length; i += step) {
+                                out[oIdx++] = data[i];
+                                out[oIdx++] = data[i + 1];
+                                short sample = (short) ((data[i + 1] << 8) | (data[i] & 0xFF));
+                                sum += Math.abs(sample);
+                            }
+                            pos.write(out, 0, oIdx);
+                            totalBytes += oIdx;
+                            if (totalBytes % 4000 < 512) {
+                                int level = (oIdx > 0) ? (int) (sum / (oIdx / 2)) : 0;
+                                //Log.i(TAG, "USB Feed: bytes=" + totalBytes + " level=" + level);
+                            }
+                        }
+                    } catch (IOException e) {
+                        Log.e(TAG, "Pipe write error", e);
+                    }
+                }
+                @Override
+                public void onError(String error) {
+                    runOnUiThread(() -> setErrorState("USB Error: " + error));
+                    try { pos.close(); } catch (IOException ignored) {}
+                }
+            });
+
+            Log.i(TAG, "Creating Recognizer...");
+            Recognizer rec = new Recognizer(model, 16000.0f);
+            Log.i(TAG, "Creating SpeechStreamService...");
+            speechStreamService = new SpeechStreamService(rec, pis, 16000);
+            Log.i(TAG, "Starting SpeechStreamService...");
+            speechStreamService.start(new RecognitionListenerAdapter());
+            setUiState(STATE_MIC);
+            Log.i(TAG, "Vosk started (USB native path)");
+
+        } catch (Exception e) {
+            Log.e(TAG, "startRecognitionWithUsbNative failed", e);
+            setErrorState(e.getMessage());
+        }
     }
 
     private void recognizeFile() {
@@ -330,7 +341,7 @@ public class VoskActivity extends AppCompatActivity implements
             speechStreamService = null;
         } else {
             Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
-            intent.setType("*/*"); // loosen restriction to prevent greyed out files
+            intent.setType("*/*");
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             filePickerLauncher.launch(intent);
         }
@@ -342,9 +353,7 @@ public class VoskActivity extends AppCompatActivity implements
             try (android.database.Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
                 if (cursor != null && cursor.moveToFirst()) {
                     int idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
-                    if (idx >= 0) {
-                        result = cursor.getString(idx);
-                    }
+                    if (idx >= 0) result = cursor.getString(idx);
                 }
             }
         }
@@ -352,58 +361,114 @@ public class VoskActivity extends AppCompatActivity implements
             result = uri.getPath();
             if (result != null) {
                 int cut = result.lastIndexOf('/');
-                if (cut != -1) {
-                    result = result.substring(cut + 1);
-                }
+                if (cut != -1) result = result.substring(cut + 1);
             }
         }
         return result != null ? result : "unknown_file";
     }
 
     private void startRecognizingFile(Uri uri) {
-        Log.v(TAG,"startRecognizingFile");
+        if (model == null) { initModel(); return; }
         setUiState(STATE_FILE);
-        
         historyText.append("\n載入檔案: ").append(getFileName(uri)).append("\n");
         updateTextView("");
-        
         try {
-            // Removed English grammar restriction to allow Chinese recognition
             Recognizer rec = new Recognizer(model, 16000.f);
-
             InputStream ais = getContentResolver().openInputStream(uri);
             if (ais == null) throw new IOException("Failed to open file");
             if (ais.skip(44) != 44) throw new IOException("File too short");
-
             speechStreamService = new SpeechStreamService(rec, ais, 16000);
-            speechStreamService.start(this);
+            speechStreamService.start(new RecognitionListenerAdapter());
         } catch (IOException e) {
             setErrorState(e.getMessage());
         }
     }
 
-    private void recognizeMicrophone() {
-        if (speechService != null) {
-            setUiState(STATE_DONE);
-            speechService.stop();
-            speechService = null;
-        } else {
-            setUiState(STATE_MIC);
+    private StringBuilder historyText = new StringBuilder();
+
+    private void appendStatus(String message) {
+        String ts = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(new java.util.Date());
+        historyText.append("[").append(ts).append("] ").append(message).append("\n");
+        runOnUiThread(() -> updateTextView(null));
+    }
+
+    private String toTraditional(String text) {
+        if (text == null || text.isEmpty()) return text;
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
             try {
-                Recognizer rec = new Recognizer(model, 16000.0f);
-                speechService = new SpeechService(rec, 16000.0f);
-                speechService.startListening(this);
-            } catch (IOException e) {
-                setErrorState(e.getMessage());
+                android.icu.text.Transliterator t = android.icu.text.Transliterator.getInstance("Hans-Hant");
+                return t.transliterate(text);
+            } catch (Exception e) {
+                try {
+                    android.icu.text.Transliterator t = android.icu.text.Transliterator.getInstance("Simplified-Traditional");
+                    return t.transliterate(text);
+                } catch (Exception e2) { return text; }
             }
         }
+        return text;
     }
 
+    private String parseText(String hypothesis, String key) {
+        try {
+            org.json.JSONObject obj = new org.json.JSONObject(hypothesis);
+            if (obj.has(key)) return toTraditional(obj.getString(key).trim());
+        } catch (org.json.JSONException e) {}
+        return "";
+    }
 
-    private void pause(boolean checked) {
-        if (speechService != null) {
-            speechService.setPause(checked);
+    private void updateTextView(String partial) {
+        String currentText = historyText.toString();
+        String[] lines = currentText.split("\n");
+        if (lines.length > 50) {
+            historyText.setLength(0);
+            for (int i = lines.length - 50; i < lines.length; i++) {
+                if (!lines[i].trim().isEmpty()) historyText.append(lines[i]).append("\n");
+            }
         }
+        String displayText = historyText.toString();
+        if (partial != null && !partial.isEmpty()) displayText += partial + " ...";
+        resultView.setText(displayText);
+        resultView.post(() -> {
+            if (resultView.getLayout() != null) {
+                int scrollAmount = resultView.getLayout().getLineBottom(resultView.getLineCount() - 1)
+                    - resultView.getHeight() + resultView.getPaddingBottom();
+                resultView.scrollTo(0, scrollAmount > 0 ? scrollAmount : 0);
+            }
+        });
     }
 
+    private class RecognitionListenerAdapter implements org.vosk.android.RecognitionListener {
+        @Override
+        public void onPartialResult(String hypothesis) {
+            //Log.d(TAG, "onPartialResult: " + hypothesis);
+            String partial = parseText(hypothesis, "partial");
+            String ts = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(new java.util.Date());
+            runOnUiThread(() -> updateTextView("[" + ts + "] " + partial));
+        }
+        @Override
+        public void onResult(String hypothesis) {
+            Log.d(TAG, "onResult: " + hypothesis);
+            String text = parseText(hypothesis, "text");
+            if (!text.isEmpty()) {
+                String ts = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(new java.util.Date());
+                historyText.append("[").append(ts).append("] ").append(text).append("\n");
+                runOnUiThread(() -> updateTextView(null));
+            }
+        }
+        @Override
+        public void onFinalResult(String hypothesis) {
+            String text = parseText(hypothesis, "text");
+            if (!text.isEmpty()) {
+                String ts = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(new java.util.Date());
+                historyText.append("[").append(ts).append("] ").append(text).append("\n");
+                runOnUiThread(() -> updateTextView(null));
+            }
+            speechStreamService = null;
+            setUiState(STATE_DONE);
+        }
+        @Override
+        public void onError(Exception exception) { setErrorState(exception.getMessage()); }
+        @Override
+        public void onTimeout() { setUiState(STATE_DONE); }
+    }
 }

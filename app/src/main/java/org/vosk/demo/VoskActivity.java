@@ -49,6 +49,7 @@ public class VoskActivity extends AppCompatActivity {
     static private final int STATE_MIC = 4;
 
     private static final int PERMISSIONS_REQUEST_RECORD_AUDIO = 1;
+    private static final int PERMISSIONS_REQUEST_CAMERA = 2;
     private static final String TAG = "innocomm";
 
     private static final String[] LANG_LABELS = {"English", "中文", "日本語"};
@@ -71,6 +72,7 @@ public class VoskActivity extends AppCompatActivity {
     private TextView resultView;
     private Spinner languageSpinner;
     private UsbNativeAudioManager usbNativeAudioManager;
+    private UsbDevice pendingUsbDevice;
     private String currentModelName = MODEL_NAMES[DEFAULT_LANG_IDX];
     private boolean isFirstReady = true;
 
@@ -156,6 +158,14 @@ public class VoskActivity extends AppCompatActivity {
         if (requestCode == PERMISSIONS_REQUEST_RECORD_AUDIO && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             currentModelName = MODEL_NAMES[languageSpinner.getSelectedItemPosition()];
             initModel();
+        } else if (requestCode == PERMISSIONS_REQUEST_CAMERA) {
+            UsbDevice device = pendingUsbDevice;
+            pendingUsbDevice = null;
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED && device != null) {
+                startRecognitionWithUsbNative(device);
+            } else {
+                setErrorState("需要 CAMERA 權限才能向系統要求此 USB 裝置的存取權");
+            }
         }
     }
 
@@ -276,6 +286,16 @@ public class VoskActivity extends AppCompatActivity {
 
     private void startRecognitionWithUsbNative(UsbDevice usbDev) {
         if (model == null) { initModel(); return; }
+
+        // UVC 攝影機的麥克風:系統規定 App 必須先持有 CAMERA 執行階段權限,
+        // 否則 UsbManager.requestPermission() 會被直接判定為拒絕,USB 權限對話框根本不會跳出來。
+        if (UsbNativeAudioManager.isVideoClassDevice(usbDev)
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            pendingUsbDevice = usbDev;
+            ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.CAMERA}, PERMISSIONS_REQUEST_CAMERA);
+            return;
+        }
+
         appendStatus("Connecting to USB audio...");
         try {
             final PipedOutputStream pos = new PipedOutputStream();
@@ -284,6 +304,23 @@ public class VoskActivity extends AppCompatActivity {
             usbNativeAudioManager = new UsbNativeAudioManager(this);
             usbNativeAudioManager.start(usbDev, new UsbNativeAudioManager.AudioDataListener() {
                 private long totalBytes = 0;
+                @Override
+                public void onStarted() {
+                    // USB 串流確定開起來後才啟動 Vosk,避免權限被拒時 UI 還顯示 "Say something"
+                    runOnUiThread(() -> {
+                        try {
+                            Log.i(TAG, "Creating Recognizer...");
+                            Recognizer rec = new Recognizer(model, 16000.0f);
+                            speechStreamService = new SpeechStreamService(rec, pis, 16000);
+                            speechStreamService.start(new RecognitionListenerAdapter());
+                            setUiState(STATE_MIC);
+                            Log.i(TAG, "Vosk started (USB native path)");
+                        } catch (IOException e) {
+                            Log.e(TAG, "start SpeechStreamService failed", e);
+                            setErrorState(e.getMessage());
+                        }
+                    });
+                }
                 @Override
                 public void onRawPcmReceived(byte[] data) {
                     if (data == null || data.length == 0) return;
@@ -314,19 +351,13 @@ public class VoskActivity extends AppCompatActivity {
                 }
                 @Override
                 public void onError(String error) {
-                    runOnUiThread(() -> setErrorState("USB Error: " + error));
+                    runOnUiThread(() -> {
+                        if (usbNativeAudioManager != null) { usbNativeAudioManager.stop(); usbNativeAudioManager = null; }
+                        setErrorState("USB Error: " + error);
+                    });
                     try { pos.close(); } catch (IOException ignored) {}
                 }
             });
-
-            Log.i(TAG, "Creating Recognizer...");
-            Recognizer rec = new Recognizer(model, 16000.0f);
-            Log.i(TAG, "Creating SpeechStreamService...");
-            speechStreamService = new SpeechStreamService(rec, pis, 16000);
-            Log.i(TAG, "Starting SpeechStreamService...");
-            speechStreamService.start(new RecognitionListenerAdapter());
-            setUiState(STATE_MIC);
-            Log.i(TAG, "Vosk started (USB native path)");
 
         } catch (Exception e) {
             Log.e(TAG, "startRecognitionWithUsbNative failed", e);
